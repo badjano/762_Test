@@ -40,7 +40,7 @@ namespace DistrictControl.Fight
 
     public sealed class Brawl
     {
-        public static event Action<Battler, Battler> ShotFired;
+        public static event Action<ShotEvent> ShotFired;
 
         public event Action Finished;
 
@@ -81,7 +81,7 @@ namespace DistrictControl.Fight
         {
             if (shooter == null || victim == null || !victim.Alive) return;
 
-            ShotFired?.Invoke(shooter, victim);
+            ShotFired?.Invoke(ShotEvent.From(shooter, victim));
 
             if (UnityEngine.Random.value <= shooter.HitChance)
                 victim.Damage(25);

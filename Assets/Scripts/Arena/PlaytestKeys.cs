@@ -46,7 +46,13 @@ namespace DistrictControl.Arena
                 gameObject.AddComponent<ArenaStressLights>();
 
             if (GetComponent<ShotPresenter>() == null)
-                gameObject.AddComponent<ShotPresenter>();
+            {
+                var presenter = gameObject.AddComponent<ShotPresenter>();
+                presenter.Bind(ShotFx.Shared);
+            }
+
+            if (GetComponent<PerfOverlay>() == null)
+                gameObject.AddComponent<PerfOverlay>();
 
             if (GetComponent<PresentStats>() == null)
                 gameObject.AddComponent<PresentStats>();

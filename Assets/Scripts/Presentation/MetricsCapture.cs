@@ -1,5 +1,4 @@
 #if UNITY_EDITOR
-using System.Collections.Generic;
 using DistrictControl.Arena;
 using UnityEditor;
 using UnityEditor.SceneManagement;
@@ -100,7 +99,7 @@ namespace DistrictControl.Presentation
                 var setPass = UnityStats.setPassCalls;
                 var lights = ShotFx.LiveLightCount;
                 var kids = ShotFx.PoolChildCount;
-                var uniqueMats = CountUniqueUnitMaterials();
+                var uniqueMats = UnitDrawProbe.CountUniqueUnitMaterials();
                 if (lights > _maxLights) _maxLights = lights;
                 if (kids > _maxPoolKids) _maxPoolKids = kids;
                 _sumBatches += batches;
@@ -119,7 +118,7 @@ namespace DistrictControl.Presentation
                 SessionState.SetBool(ActiveKey, false);
                 var avgB = _samples > 0 ? _sumBatches / _samples : 0;
                 var avgS = _samples > 0 ? _sumSetPass / _samples : 0;
-                var uniqueMats = CountUniqueUnitMaterials();
+                var uniqueMats = UnitDrawProbe.CountUniqueUnitMaterials();
                 Debug.Log(
                     $"[MetricsCapture:{tag}] SUMMARY samples={_samples} avgBatches={avgB} " +
                     $"avgSetPass={avgS} uniqueUnitMats={uniqueMats} " +
@@ -127,18 +126,6 @@ namespace DistrictControl.Presentation
                 EditorApplication.isPlaying = false;
                 EditorApplication.delayCall += () => EditorApplication.Exit(0);
             }
-        }
-
-        private static int CountUniqueUnitMaterials()
-        {
-            var set = new HashSet<Material>();
-            foreach (var r in Object.FindObjectsByType<Renderer>(FindObjectsSortMode.None))
-            {
-                if (r == null || r.sharedMaterial == null) continue;
-                if (r.GetComponentInParent<DistrictControl.Units.StreetUnit>() == null) continue;
-                set.Add(r.sharedMaterial);
-            }
-            return set.Count;
         }
     }
 }

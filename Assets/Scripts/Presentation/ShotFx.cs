@@ -4,79 +4,88 @@ using UnityEngine;
 
 namespace DistrictControl.Presentation
 {
-    public static class ShotFx
+    public sealed class ShotFx : IShotPresentation
     {
-        public static bool Enabled = true;
+        public static ShotFx Shared { get; } = new();
 
-        private const int MaxActiveLights = 8;
-        private const int PoolWarmSize = 48;
-
-        private static Material _particleMat;
-        private static Material _tracerMat;
-        private static readonly Queue<ParticleSystem> MuzzlePool = new();
-        private static readonly Queue<ParticleSystem> ImpactPool = new();
-        private static readonly Queue<Transform> TracerPool = new();
-        private static readonly Queue<Light> LightPool = new();
-        private static readonly List<Light> ActiveLights = new();
-        private static Transform _poolRoot;
-        private static bool _warmed;
-        private static int _muzzleAlive;
-        private static int _impactAlive;
-        private static int _tracerAlive;
+        public static bool Enabled
+        {
+            get => Shared._enabled;
+            set => Shared._enabled = value;
+        }
 
         public static void Play(Battler shooter, Battler victim)
         {
-            if (!Enabled || shooter == null) return;
+            if (shooter == null) return;
+            Shared.Present(ShotEvent.From(shooter, victim));
+        }
 
+        public static void Play(in ShotEvent shot) => Shared.Present(shot);
+
+        public static int LiveLightCount => Shared.CountLiveLights();
+        public static int PoolChildCount => Shared._poolRoot != null ? Shared._poolRoot.childCount : 0;
+        public static int ParticleInUse =>
+            (Shared._muzzlePool?.InUseCount ?? 0)
+            + (Shared._impactPool?.InUseCount ?? 0)
+            + (Shared._tracerPool?.InUseCount ?? 0);
+
+        private bool _enabled = true;
+        private ShotFxBudget _budget;
+        private Material _particleMat;
+        private Material _tracerMat;
+        private ComponentPool<ParticleSystem> _muzzlePool;
+        private ComponentPool<ParticleSystem> _impactPool;
+        private ComponentPool<Transform> _tracerPool;
+        private ComponentPool<Light> _lightPool;
+        private readonly List<Light> _activeLights = new();
+        private Transform _poolRoot;
+        private ShotFxRunner _runner;
+        private bool _ready;
+
+        bool IShotPresentation.Enabled
+        {
+            get => _enabled;
+            set => _enabled = value;
+        }
+
+        public void Present(in ShotEvent shot)
+        {
+            if (!_enabled || shot.Shooter == null) return;
             EnsureReady();
-
-            var origin = shooter.transform.position + Vector3.up * 1.2f;
-            var impact = victim != null
-                ? victim.transform.position + Vector3.up * 1.0f
-                : origin + shooter.transform.forward * 2f;
-
-            SpawnMuzzle(origin);
-            SpawnTracer(origin, impact);
-            SpawnImpact(impact);
-            SpawnMuzzleLight(origin);
+            SpawnMuzzle(shot.Muzzle);
+            SpawnTracer(shot.Muzzle, shot.Impact);
+            SpawnImpact(shot.Impact);
+            SpawnMuzzleLight(shot.Muzzle);
         }
 
-        public static int LiveLightCount
+        private void EnsureReady()
         {
-            get
-            {
-                PruneLights();
-                return ActiveLights.Count;
-            }
-        }
+            if (_ready) return;
+            _budget = ShotFxBudget.LoadOrDefault();
 
-        public static int PoolChildCount => _poolRoot != null ? _poolRoot.childCount : 0;
-
-        private static void EnsureReady()
-        {
             if (_poolRoot == null)
             {
                 var go = new GameObject("ShotFx_Pool");
                 Object.DontDestroyOnLoad(go);
                 _poolRoot = go.transform;
+                _runner = go.AddComponent<ShotFxRunner>();
             }
 
             EnsureMaterials();
-            if (_warmed) return;
-            _warmed = true;
 
-            for (var i = 0; i < PoolWarmSize; i++)
-            {
-                MuzzlePool.Enqueue(CreateMuzzle());
-                ImpactPool.Enqueue(CreateImpact());
-                TracerPool.Enqueue(CreateTracer());
-            }
+            _muzzlePool = new ComponentPool<ParticleSystem>(_budget.ParticlePoolSize, CreateMuzzle);
+            _impactPool = new ComponentPool<ParticleSystem>(_budget.ParticlePoolSize, CreateImpact);
+            _tracerPool = new ComponentPool<Transform>(_budget.ParticlePoolSize, CreateTracer);
+            _lightPool = new ComponentPool<Light>(_budget.MaxActiveLights, CreateLight);
 
-            for (var i = 0; i < MaxActiveLights; i++)
-                LightPool.Enqueue(CreateLight());
+            _muzzlePool.Prewarm(_budget.ParticlePoolSize);
+            _impactPool.Prewarm(_budget.ParticlePoolSize);
+            _tracerPool.Prewarm(_budget.ParticlePoolSize);
+            _lightPool.Prewarm(_budget.MaxActiveLights);
+            _ready = true;
         }
 
-        private static void EnsureMaterials()
+        private void EnsureMaterials()
         {
             if (_particleMat == null)
             {
@@ -99,51 +108,43 @@ namespace DistrictControl.Presentation
             }
         }
 
-        private static void SpawnMuzzle(Vector3 pos)
+        private void SpawnMuzzle(Vector3 pos)
         {
-            if (MuzzlePool.Count == 0) return;
-            var ps = MuzzlePool.Dequeue();
-            _muzzleAlive++;
+            if (!_muzzlePool.TryRent(out var ps)) return;
             var go = ps.gameObject;
             go.transform.position = pos;
             go.SetActive(true);
             ps.Clear(true);
             ps.Play(true);
-            ReturnLater(go, () =>
+            _runner.ReturnAfter(_budget.MuzzleLife, () =>
             {
                 if (ps == null) return;
                 ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
                 go.SetActive(false);
-                MuzzlePool.Enqueue(ps);
-                _muzzleAlive--;
-            }, 0.35f);
+                _muzzlePool.Return(ps);
+            });
         }
 
-        private static void SpawnImpact(Vector3 pos)
+        private void SpawnImpact(Vector3 pos)
         {
-            if (ImpactPool.Count == 0) return;
-            var ps = ImpactPool.Dequeue();
-            _impactAlive++;
+            if (!_impactPool.TryRent(out var ps)) return;
             var go = ps.gameObject;
             go.transform.position = pos;
             go.SetActive(true);
             ps.Clear(true);
             ps.Play(true);
-            ReturnLater(go, () =>
+            _runner.ReturnAfter(_budget.ImpactLife, () =>
             {
                 if (ps == null) return;
                 ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
                 go.SetActive(false);
-                ImpactPool.Enqueue(ps);
-                _impactAlive--;
-            }, 0.4f);
+                _impactPool.Return(ps);
+            });
         }
 
-        private static void SpawnTracer(Vector3 from, Vector3 to)
+        private void SpawnTracer(Vector3 from, Vector3 to)
         {
-            if (TracerPool.Count == 0) return;
-            var tr = TracerPool.Dequeue();
-            _tracerAlive++;
+            if (!_tracerPool.TryRent(out var tr)) return;
             var go = tr.gameObject;
             var mid = (from + to) * 0.5f;
             var dir = to - from;
@@ -151,48 +152,47 @@ namespace DistrictControl.Presentation
             tr.SetPositionAndRotation(mid, Quaternion.LookRotation(dir.normalized));
             tr.localScale = new Vector3(0.06f, 0.06f, len);
             go.SetActive(true);
-            ReturnLater(go, () =>
+            _runner.ReturnAfter(_budget.TracerLife, () =>
             {
                 if (tr == null) return;
                 go.SetActive(false);
-                TracerPool.Enqueue(tr);
-                _tracerAlive--;
-            }, 0.1f);
+                _tracerPool.Return(tr);
+            });
         }
 
-        private static void SpawnMuzzleLight(Vector3 pos)
+        private void SpawnMuzzleLight(Vector3 pos)
         {
             PruneLights();
-            while (ActiveLights.Count >= MaxActiveLights)
+            while (_activeLights.Count >= _budget.MaxActiveLights)
             {
-                var oldest = ActiveLights[0];
-                ActiveLights.RemoveAt(0);
+                var oldest = _activeLights[0];
+                _activeLights.RemoveAt(0);
                 if (oldest == null) continue;
                 oldest.enabled = false;
                 oldest.gameObject.SetActive(false);
-                LightPool.Enqueue(oldest);
+                _lightPool.Return(oldest);
             }
 
-            if (LightPool.Count == 0) return;
+            if (!_lightPool.TryRent(out var light)) return;
 
-            var light = LightPool.Dequeue();
             var go = light.gameObject;
             go.transform.position = pos;
-            light.intensity = 2.5f;
+            light.intensity = _budget.LightIntensity;
+            light.range = _budget.LightRange;
             light.enabled = true;
             go.SetActive(true);
-            ActiveLights.Add(light);
-            ReturnLater(go, () =>
+            _activeLights.Add(light);
+            _runner.ReturnAfter(_budget.LightLife, () =>
             {
                 if (light == null) return;
                 light.enabled = false;
                 go.SetActive(false);
-                ActiveLights.Remove(light);
-                LightPool.Enqueue(light);
-            }, 0.08f);
+                _activeLights.Remove(light);
+                _lightPool.Return(light);
+            });
         }
 
-        private static ParticleSystem CreateMuzzle()
+        private ParticleSystem CreateMuzzle()
         {
             var go = new GameObject("FX_Muzzle");
             go.transform.SetParent(_poolRoot, false);
@@ -207,15 +207,14 @@ namespace DistrictControl.Presentation
 
             var emission = ps.emission;
             emission.rateOverTime = 0f;
-            emission.SetBursts(new[] { new ParticleSystem.Burst(0f, 8) });
+            emission.SetBursts(new[] { new ParticleSystem.Burst(0f, (short)_budget.MuzzleBurst) });
 
-            var renderer = go.GetComponent<ParticleSystemRenderer>();
-            renderer.sharedMaterial = _particleMat;
+            go.GetComponent<ParticleSystemRenderer>().sharedMaterial = _particleMat;
             go.SetActive(false);
             return ps;
         }
 
-        private static ParticleSystem CreateImpact()
+        private ParticleSystem CreateImpact()
         {
             var go = new GameObject("FX_Impact");
             go.transform.SetParent(_poolRoot, false);
@@ -230,19 +229,18 @@ namespace DistrictControl.Presentation
 
             var emission = ps.emission;
             emission.rateOverTime = 0f;
-            emission.SetBursts(new[] { new ParticleSystem.Burst(0f, 10) });
+            emission.SetBursts(new[] { new ParticleSystem.Burst(0f, (short)_budget.ImpactBurst) });
 
             var shape = ps.shape;
             shape.shapeType = ParticleSystemShapeType.Sphere;
             shape.radius = 0.2f;
 
-            var renderer = go.GetComponent<ParticleSystemRenderer>();
-            renderer.sharedMaterial = _particleMat;
+            go.GetComponent<ParticleSystemRenderer>().sharedMaterial = _particleMat;
             go.SetActive(false);
             return ps;
         }
 
-        private static Transform CreateTracer()
+        private Transform CreateTracer()
         {
             var go = GameObject.CreatePrimitive(PrimitiveType.Cube);
             go.name = "FX_Tracer";
@@ -254,34 +252,33 @@ namespace DistrictControl.Presentation
             return go.transform;
         }
 
-        private static Light CreateLight()
+        private Light CreateLight()
         {
             var go = new GameObject("FX_MuzzleLight");
             go.transform.SetParent(_poolRoot, false);
             var light = go.AddComponent<Light>();
             light.type = LightType.Point;
             light.color = new Color(1f, 0.75f, 0.35f);
-            light.intensity = 2.5f;
-            light.range = 5f;
+            light.intensity = _budget.LightIntensity;
+            light.range = _budget.LightRange;
             light.shadows = LightShadows.None;
             light.enabled = false;
             go.SetActive(false);
             return light;
         }
 
-        private static void ReturnLater(GameObject go, System.Action action, float delay)
+        private int CountLiveLights()
         {
-            if (_poolRoot == null) return;
-            var runner = _poolRoot.GetComponent<ShotFxRunner>() ?? _poolRoot.gameObject.AddComponent<ShotFxRunner>();
-            runner.ReturnAfter(delay, action);
+            PruneLights();
+            return _activeLights.Count;
         }
 
-        private static void PruneLights()
+        private void PruneLights()
         {
-            for (var i = ActiveLights.Count - 1; i >= 0; i--)
+            for (var i = _activeLights.Count - 1; i >= 0; i--)
             {
-                if (ActiveLights[i] == null)
-                    ActiveLights.RemoveAt(i);
+                if (_activeLights[i] == null)
+                    _activeLights.RemoveAt(i);
             }
         }
     }

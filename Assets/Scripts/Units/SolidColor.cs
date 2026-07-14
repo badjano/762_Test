@@ -10,14 +10,23 @@ namespace DistrictControl.Units
         private static readonly int ColorId = Shader.PropertyToID("_Color");
         private static readonly MaterialPropertyBlock Block = new();
 
+        public static Material SharedMaterial
+        {
+            get
+            {
+                EnsureShared();
+                return _shared;
+            }
+        }
+
         public static void Apply(Renderer renderer, Color color)
         {
             if (renderer == null) return;
 
             EnsureShared();
-            renderer.sharedMaterial = _shared;
+            if (!ReferenceEquals(renderer.sharedMaterial, _shared))
+                renderer.sharedMaterial = _shared;
 
-            Block.Clear();
             renderer.GetPropertyBlock(Block);
             Block.SetColor(BaseColorId, color);
             Block.SetColor(ColorId, color);
@@ -31,15 +40,19 @@ namespace DistrictControl.Units
             var fromResources = Resources.Load<Material>("UnitBase");
             if (fromResources != null)
             {
-                _shared = new Material(fromResources);
-                _shared.name = "UnitColor_Shared";
-                _shared.enableInstancing = true;
+                _shared = new Material(fromResources)
+                {
+                    name = "UnitColor_Shared",
+                    enableInstancing = true
+                };
                 return;
             }
 
-            _shared = new Material(GetUrpShader());
-            _shared.name = "UnitColor_Shared";
-            _shared.enableInstancing = true;
+            _shared = new Material(GetUrpShader())
+            {
+                name = "UnitColor_Shared",
+                enableInstancing = true
+            };
             SetColor(_shared, Color.white);
         }
 

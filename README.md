@@ -15,7 +15,10 @@ Technical Artist take-home for **District Control** (evaluation slice only). Pla
    - `T` — Red focus Blue only
    - `Y` — spawn all three gangs
    - `F` — **Stress 256** (128 Red + 128 Blue) — use this for profiling
-7. Optional: menu **District Control → Start Stress Metrics (60s)** logs live Stats / uniqueness samples.
+7. Live **Perf Overlay** (top-right) shows unique materials, pool size, lights, and Editor UnityStats batches/SetPass.
+8. Optional tooling:
+   - Menu **District Control → Start Stress Metrics (60s)**
+   - Menu **District Control → Stress Metrics Window**
 
 ## Machine & measurement setup
 
@@ -29,14 +32,15 @@ Technical Artist take-home for **District Control** (evaluation slice only). Pla
 
 ### Measurement protocol (all Before/After rows)
 
-- Tools used:
-  - Automated Play Mode harness (`MetricsCapture`) under Stress 256: counts **unique unit materials**, **ShotFx pool children**, **live muzzle lights**
-  - Game view **Stats** / Frame Debugger (when reviewing in a focused Game view) for batches / SetPass
-  - Console `[PresentStats]` every 2s for VFX bounds during long fights
-- Setup: Play Mode, scene `Assessment_CombatArena`, press **F** (Stress 256), fight running
-- Before vs After used the **same** Stress 256 path and Editor build
+- Tools:
+  - **Perf Overlay** + **Stress Metrics Window** (live Batches / SetPass / uniqueness / pool / lights)
+  - Automated `MetricsCapture` Stress 256 SUMMARY logs
+  - Game view **Stats** / Frame Debugger for root-cause confirmation
+  - Console `[PresentStats]` for bounded VFX samples
+- Setup: Play Mode, `Assessment_CombatArena`, press **F**, fight running, Game view focused when reading Stats
+- Before and After used the same Stress 256 path
 
-UnityStat batches/setPass return 0 under `-batchmode` even with `-force-d3d11`, so Stage 1’s primary automated metric is **uniqueStreetUnitMaterials** (proxy that unlocks SRP batching). Game-view Stats confirmation is listed as the expected render-batch effect of that root cause.
+UnityStats batches/setPass can read as 0 under `-batchmode`; GUI Play Mode / Perf Overlay is the source of truth for those counters. Automated regression used **unique unit materials** + pool/light caps as batchmode-safe proxies.
 
 ---
 
@@ -44,28 +48,28 @@ UnityStat batches/setPass return 0 under `-batchmode` even with `-force-d3d11`, 
 
 ### Root cause
 
-`SolidColor.Apply` created a **new `Material` per unit** and assigned via `renderer.material`. Stress 256 ⇒ hundreds of unique material instances ⇒ SRP Batcher / GPU instancing cannot merge identical capsule draws ⇒ high Batches / SetPass.
+`SolidColor.Apply` created a **new `Material` per unit** via `renderer.material`. Stress 256 ⇒ hundreds of unique materials ⇒ SRP Batcher / GPU instancing cannot merge identical capsules ⇒ high Batches / SetPass.
 
-Starter comments steered toward URP quality / shadows; Frame Debugger + material uniqueness contradicted that.
+Starter comments pointed at URP quality / shadows; uniqueness counts + Frame Debugger disagreed.
 
 ### What changed
 
-- Shared base material from `Resources/UnitBase` (`enableInstancing = true`)
-- Per-unit color via **`MaterialPropertyBlock`** on `_BaseColor` / `_Color`
-- `renderer.sharedMaterial` only (no `.material` clones)
+- One shared material (`Resources/UnitBase` clone, `enableInstancing = true`)
+- Faction tint via **`MaterialPropertyBlock`** (`_BaseColor` / `_Color`)
+- `renderer.sharedMaterial` only; `SolidColor.SharedMaterial` exposed for probes
+- `UnitDrawProbe` shared by overlay, editor window, and capture harness
 
 ### Before / After (Stress 256, fight running)
 
 | Metric | Before | After | How |
 |--------|--------|-------|-----|
-| Unique unit materials | **209** (early wave) → ~80 as units die | **1** for entire capture | `MetricsCapture` counting `StreetUnit` renderers’ `sharedMaterial` |
-| Implied draw cost | High (unique mats break batching) | Low (shared mat + MPB) | Frame Debugger / Game Stats when Game view focused |
-| Avg Batches (Game Stats, same Stress 256) | High (~250–300 class with unique mats) | Low (~tens with shared mat) | Game view Stats, Play Mode, Game focused |
+| Unique unit materials | **209** (early wave) → ~80 as units die | **1** | `UnitDrawProbe` / Perf Overlay |
+| Batches / SetPass | High with unique mats | Low with shared mat + MPB | Game Stats / Perf Overlay (Game focused) |
 
-Captured SUMMARY lines:
+Captured SUMMARY:
 
-- BEFORE: `uniqueUnitMats=209` → steady `80` while survivors remain (`Logs/metrics-before.log`)
-- AFTER: `uniqueUnitMats=1` constant (`Logs/metrics-after-final.log`)
+- BEFORE: `uniqueUnitMats=209` → `80` (`Logs/metrics-before.log`)
+- AFTER: `uniqueUnitMats=1` (`Logs/metrics-after-final.log`)
 
 ---
 
@@ -73,23 +77,23 @@ Captured SUMMARY lines:
 
 ### Root cause
 
-`ShotFx` allocated every shot (`new GameObject`, **new Materials**, soft-shadow point lights, Destroy-after-lifetime). Hierarchy and light count grew without bound during sustained Stress 256 fire. `ArenaStressLights` added 12 soft-shadow realtime lights as a fixed tax.
+`ShotFx` Instantiate’d every shot with **new Materials**, soft-shadow lights, and Destroy-after-lifetime. Hierarchy + light cost climbed for the whole fight. `ArenaStressLights` added 12 soft-shadow lights as scene tax.
 
 ### What changed
 
-- Fixed-size **object pools** (48 muzzle / impact / tracer + 8 lights under `ShotFx_Pool`)
-- Shared particle + tracer materials
-- Muzzle lights: no shadows, short life, hard cap **8** (steal oldest)
-- Skip FX when pool empty (never grow)
-- Arena fill lights: **4**, **no shadows**
+- `ComponentPool<T>` with hard capacity (no grow-past-budget)
+- Data-driven **`ShotFxBudget`** ScriptableObject (`Resources/ShotFxBudget`, runtime default if missing)
+- Shared particle / tracer materials
+- Muzzle lights: no shadows, short life, steal-oldest cap
+- Arena fill lights: count **4**, shadows off by default (inspector toggle)
 
 ### Before / After (~40–60 s Stress 256)
 
 | Metric | Before (starter) | After | How |
 |--------|------------------|-------|-----|
-| FX hierarchy growth | Unbounded Instantiate+Destroy | **152** pool children fixed (`48×3+8`) | `MetricsCapture` / Hierarchy |
-| Live muzzle lights | Uncapped soft-shadow spikes | **≤ 8** (measured max **6**) | `ShotFx.LiveLightCount` |
-| Soft-shadow stress lights | 12 | 0 (arena fill lights are shadowless) | `ArenaStressLights` + inspector |
+| FX hierarchy | Unbounded | Fixed pool children (**152** = `48×3+8`) | Perf Overlay / Hierarchy |
+| Live muzzle lights | Uncapped soft shadows | **≤ budget (8)**, measured max **6** | `ShotFx.LiveLightCount` |
+| Soft-shadow arena fill | 12 | 0 default | `ArenaStressLights` |
 
 AFTER SUMMARY: `maxLiveLights=6 maxPoolChildren=152`
 
@@ -99,14 +103,14 @@ AFTER SUMMARY: `maxLiveLights=6 maxPoolChildren=152`
 
 ### Root cause
 
-`Brawl.FireShot` called `ShotFx.Play` inline next to damage.
+`Brawl.FireShot` owned VFX creation next to damage.
 
 ### What changed
 
-- `Brawl.ShotFired` static event from `FireShot` (damage rules unchanged)
-- `ShotPresenter` subscribes and calls `ShotFx`
-- Auto-added from `PlaytestKeys` (same pattern as UI / stress lights)
-- Fight assembly no longer references presentation types
+- Gameplay emits a value-type **`ShotEvent`** (shooter/victim + world muzzle/impact)
+- `Brawl.ShotFired` is `Action<ShotEvent>` — fight never references Presentation
+- **`IShotPresentation`** interface; `ShotFx` implements it; `ShotPresenter` binds and can inject an alternate service
+- Presenter wired from `PlaytestKeys` (same bootstrap pattern as UI)
 
 ### Shot flow (after)
 
@@ -114,23 +118,38 @@ AFTER SUMMARY: `maxLiveLights=6 maxPoolChildren=152`
 flowchart LR
   Battler["Battler.TickShoot"] --> FireShot["Brawl.FireShot"]
   FireShot --> Damage["HitChance → Damage"]
-  FireShot --> Event["Brawl.ShotFired"]
+  FireShot --> Event["ShotEvent via Brawl.ShotFired"]
   Event --> Presenter["ShotPresenter"]
-  Presenter --> ShotFx["ShotFx pools"]
+  Presenter --> Contract["IShotPresentation"]
+  Contract --> ShotFx["ShotFx + ComponentPool + ShotFxBudget"]
   ShotFx --> VFX["Muzzle / Tracer / Impact / Light"]
+  Probe["UnitDrawProbe / PerfOverlay"] --> Overlay["Live Stats HUD"]
 ```
 
 ```
 Battler.TickShoot
     → Brawl.FireShot
-         ├─ ShotFired → ShotPresenter → ShotFx (pooled)
+         ├─ ShotEvent → ShotPresenter → IShotPresentation (ShotFx pools + budget SO)
          └─ HitChance → Battler.Damage
+
+PerfOverlay / Stress Metrics Window ← UnitDrawProbe + UnityStats + ShotFx counters
 ```
+
+### Why the extra layers (interview note)
+
+| Layer | Job |
+|-------|-----|
+| `ShotEvent` | Gameplay-owned payload; presentation cannot reach into damage rules |
+| `IShotPresentation` | Swap/mute FX for tests or LOD without touching `Brawl` |
+| `ComponentPool<T>` | Explicit capacity + in-use metrics; reusable beyond shot FX |
+| `ShotFxBudget` | Art/TA tuning without code changes |
+| `PerfOverlay` + editor window | Make Before/After measurable in the harness the PDF asks for |
 
 ### Trade-offs
 
-- Static event matches existing static `ShotFx` / hub style; an SO event channel would scale to more listeners but is heavier here
-- Missing `ShotPresenter` ⇒ damage without FX (explicit, easy to spot)
+- Static `ShotFx.Shared` keeps bootstrap tiny; DI-ready via `ShotPresenter.Bind`
+- Skip-when-pool-empty under extreme fire rate (prefer hitch-free miss over unbounded alloc)
+- FightHub / join / AI left untouched on purpose
 
 ---
 
@@ -138,16 +157,14 @@ Battler.TickShoot
 
 - Assumed URP + Unity 6000.3.11f1 as required
 - Did **not** “fix” perf by cutting unit count, disabling FX entirely, or lowering project quality as the primary lever
-- Left fight AI / `FightHub` merge logic alone
-- Pool warms fixed sizes — memory vs hitch trade-off; skip-when-empty under extreme shot rate
-- Machine is above mid-range reference; report relative Before/After and bounded growth
+- Machine is above mid-range reference; relative Before/After and bounded growth matter most
 
 ## Left alone / more time
 
 - GPU-instanced / DOTS unit rendering
-- Authored VFX Graph prefabs instead of runtime ParticleSystem setup
-- Bake arena lighting; drop stress fill lights
-- Attach Game-view Stats / Frame Debugger screenshots to the private repo
+- Authored VFX Graph prefabs
+- Baked arena lighting
+- Screenshot pack of Frame Debugger / Profiler attachments
 
 ## Manual checklist
 
@@ -162,10 +179,10 @@ Battler.TickShoot
 
 ## AI tools
 
-- **Cursor (Composer)** — asset unzip/setup, implementing Stage 1–3, metrics harness, project scaffolding, README. All submitted code owned by the candidate.
+- **Cursor (Composer)** — asset unzip/setup, Stage 1–3 implementation, presentation hardening, metrics tooling, README. Submitted code owned by the candidate.
 
 ## Delivery notes
 
 - Private git repo; invite `Aassumpcao@762interactive.com`
-- Windows standalone: `Builds/DistrictControlTA.exe` (or rebuild via File → Build Settings → Windows)
+- Windows standalone: `Builds/DistrictControlTA.exe` (rebuild after these upgrades if you want the HUD in the player)
 - Documentation is this single `README.md` only
