@@ -16,8 +16,7 @@ namespace DistrictControl.Presentation
             var lights = ShotFx.LiveLightCount;
             if (lights > _peakLights) _peakLights = lights;
 
-            var pool = GameObject.Find("ShotFx_Pool");
-            var kids = pool != null ? pool.transform.childCount : 0;
+            var kids = ShotFx.PoolChildCount;
             if (kids > _peakChildren) _peakChildren = kids;
 
             Debug.Log(
