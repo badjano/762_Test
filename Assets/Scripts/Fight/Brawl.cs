@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using DistrictControl.Units;
 using UnityEngine;
 
@@ -18,8 +17,29 @@ namespace DistrictControl.Fight
             Squad = squad;
         }
 
-        public bool Wiped => !Members.Any(m => m != null && m.Alive);
-        public IEnumerable<Battler> Up() => Members.Where(m => m != null && m.Alive);
+        public bool Wiped
+        {
+            get
+            {
+                for (var i = 0; i < Members.Count; i++)
+                {
+                    var m = Members[i];
+                    if (m != null && m.Alive) return false;
+                }
+                return true;
+            }
+        }
+
+        public int CountAlive()
+        {
+            var n = 0;
+            for (var i = 0; i < Members.Count; i++)
+            {
+                var m = Members[i];
+                if (m != null && m.Alive) n++;
+            }
+            return n;
+        }
     }
 
     public sealed class FightSlot
@@ -46,8 +66,11 @@ namespace DistrictControl.Fight
 
         private readonly List<FightSide> _sides = new();
         private readonly Dictionary<Battler, FightSlot> _slots = new();
+        private readonly List<Squad> _rivalScratch = new();
         private bool _over;
         private bool _ready;
+        private bool _slotsDirty;
+        private bool _targetsDirty;
         private float _since;
 
         public IReadOnlyList<FightSide> Sides => _sides;
@@ -65,15 +88,23 @@ namespace DistrictControl.Fight
         {
             _over = false;
             _ready = false;
+            _slotsDirty = false;
+            _targetsDirty = false;
             _since = Time.time;
         }
 
         public void UnitReady()
         {
             if (_ready) return;
-            foreach (var side in _sides)
-                foreach (var f in side.Up())
-                    if (!f.AtSlot) return;
+            for (var s = 0; s < _sides.Count; s++)
+            {
+                var members = _sides[s].Members;
+                for (var i = 0; i < members.Count; i++)
+                {
+                    var f = members[i];
+                    if (f != null && f.Alive && !f.AtSlot) return;
+                }
+            }
             _ready = true;
         }
 
@@ -89,9 +120,11 @@ namespace DistrictControl.Fight
 
         public void FighterDown()
         {
-            ShiftSlots();
-            RefreshTargets();
-            if (_sides.Count(s => !s.Wiped) <= 1) Stop();
+            // Debounce: one ShiftSlots/RefreshTargets per frame max, not per kill.
+            // Per-kill ShiftSlots was O(N²) and dominated FPS once fire started landing hits.
+            _slotsDirty = true;
+            _targetsDirty = true;
+            if (AliveSideCount() <= 1) Stop();
         }
 
         public void ShiftSlots()
@@ -101,12 +134,22 @@ namespace DistrictControl.Fight
                 var ours = _sides[i];
                 var theirs = ResolveOpponent(ours);
                 if (theirs == null) continue;
-                var living = ours.Up().ToList();
-                for (var m = 0; m < living.Count; m++)
+
+                var livingCount = ours.CountAlive();
+                if (livingCount == 0) continue;
+
+                // Build layout ONCE per side (old StandSpot-in-loop recomputed mids every unit).
+                var layout = Formation.Build(ours, theirs, livingCount);
+                var index = 0;
+                var members = ours.Members;
+                for (var m = 0; m < members.Count; m++)
                 {
-                    if (!_slots.TryGetValue(living[m], out var slot)) continue;
+                    var fighter = members[m];
+                    if (fighter == null || !fighter.Alive) continue;
+                    if (!_slots.TryGetValue(fighter, out var slot)) continue;
                     slot.Theirs = theirs;
-                    slot.StandSpot = Formation.StandSpot(ours, theirs, m, living.Count);
+                    slot.StandSpot = layout.Spot(index);
+                    index++;
                 }
             }
         }
@@ -115,41 +158,92 @@ namespace DistrictControl.Fight
         {
             if (_slots.Count > 0)
             {
-                foreach (var member in ours.Up())
+                var members = ours.Members;
+                for (var i = 0; i < members.Count; i++)
                 {
+                    var member = members[i];
+                    if (member == null || !member.Alive) continue;
                     if (!_slots.TryGetValue(member, out var slot) || slot.Theirs == null) continue;
                     if (!slot.Theirs.Wiped && slot.Theirs.Tag != ours.Tag)
                         return slot.Theirs;
                 }
             }
 
-            return _sides.FirstOrDefault(s => s != ours && s.Tag != ours.Tag && !s.Wiped);
+            for (var i = 0; i < _sides.Count; i++)
+            {
+                var s = _sides[i];
+                if (s != ours && s.Tag != ours.Tag && !s.Wiped) return s;
+            }
+            return null;
         }
 
         public void RefreshTargets()
         {
-            foreach (var side in _sides)
+            for (var i = 0; i < _sides.Count; i++)
             {
+                var side = _sides[i];
                 if (side.Squad == null) continue;
-                var rivals = _sides.Where(s => s.Tag != side.Tag).Select(s => s.Squad).ToList();
-                side.Squad.Aim.SetRivals(rivals);
+
+                _rivalScratch.Clear();
+                for (var r = 0; r < _sides.Count; r++)
+                {
+                    var other = _sides[r];
+                    if (other.Tag != side.Tag && other.Squad != null)
+                        _rivalScratch.Add(other.Squad);
+                }
+
+                side.Squad.Aim.SetRivals(_rivalScratch);
                 side.Squad.Aim.PickNextIfNeeded();
-                foreach (var f in side.Up()) f.Aim.OnSquadTargetChanged();
+
+                var members = side.Members;
+                for (var m = 0; m < members.Count; m++)
+                {
+                    var f = members[m];
+                    if (f != null && f.Alive) f.Aim.OnSquadTargetChanged();
+                }
             }
         }
 
         public void Tick()
         {
             var changed = false;
-            foreach (var side in _sides)
+            for (var i = 0; i < _sides.Count; i++)
             {
+                var side = _sides[i];
                 var n = side.Members.Count;
                 side.Members.RemoveAll(m => m == null || !m.Alive);
                 if (side.Members.Count != n) changed = true;
             }
-            if (!changed) return;
-            RefreshTargets();
-            if (_sides.Count(s => !s.Wiped) <= 1) Stop();
+
+            if (changed)
+            {
+                _slotsDirty = true;
+                _targetsDirty = true;
+            }
+
+            if (_slotsDirty)
+            {
+                ShiftSlots();
+                _slotsDirty = false;
+            }
+
+            if (_targetsDirty)
+            {
+                RefreshTargets();
+                _targetsDirty = false;
+            }
+
+            if (AliveSideCount() <= 1) Stop();
+        }
+
+        private int AliveSideCount()
+        {
+            var n = 0;
+            for (var i = 0; i < _sides.Count; i++)
+            {
+                if (!_sides[i].Wiped) n++;
+            }
+            return n;
         }
 
         public void Stop()
@@ -157,15 +251,6 @@ namespace DistrictControl.Fight
             if (_over) return;
             _over = true;
             Finished?.Invoke();
-        }
-
-        private static Vector3 Mid(IEnumerable<Battler> group)
-        {
-            var list = group.ToList();
-            if (list.Count == 0) return Vector3.zero;
-            var sum = Vector3.zero;
-            foreach (var g in list) sum += g.transform.position;
-            return sum / list.Count;
         }
     }
 }

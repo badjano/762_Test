@@ -20,6 +20,8 @@ namespace DistrictControl.Fight
             _cfg = Resources.Load<FightConfig>("FightConfig");
             if (_cfg == null)
                 _cfg = ScriptableObject.CreateInstance<FightConfig>();
+
+            CombatSimSystem.Ensure();
         }
 
         private void OnDestroy()
@@ -44,6 +46,27 @@ namespace DistrictControl.Fight
 
         public bool IsInFight(Battler f) => f != null && _busy.Contains(f);
         public void TrackSquad(Squad squad) { }
+
+        /// <summary>
+        /// Drop a unit from fight tracking when it is recycled to the pool. Pooled units are
+        /// deactivated (not destroyed), so the Update null-sweep would never evict them.
+        /// </summary>
+        public void Forget(Battler f)
+        {
+            if (f != null) _busy.Remove(f);
+        }
+
+        /// <summary>Stops every brawl and clears busy tracking — used when Stress F resets the wave.</summary>
+        public void ResetFights()
+        {
+            for (var i = 0; i < _brawls.Count; i++)
+            {
+                var b = _brawls[i];
+                if (b != null && b.Running) b.Stop();
+            }
+            _brawls.Clear();
+            _busy.Clear();
+        }
 
         public bool TryEngage(StreetUnit a, StreetUnit b)
         {
@@ -80,8 +103,22 @@ namespace DistrictControl.Fight
 
             if (!brawl.Sides.Contains(mine)) brawl.AddSide(mine);
             AimAt(mine, foe);
-            foreach (var f in a.Squad.Fighters.Where(x => x != null && !_busy.Contains(x)))
-                Enlist(brawl, mine, foe, f);
+            var fighters = a.Squad.Fighters;
+            var addCount = 0;
+            for (var i = 0; i < fighters.Count; i++)
+            {
+                var f = fighters[i];
+                if (f != null && !_busy.Contains(f)) addCount++;
+            }
+            var living = Mathf.Max(1, mine.CountAlive() + addCount);
+            var layout = Formation.Build(mine, foe, living);
+            var index = mine.CountAlive();
+            for (var i = 0; i < fighters.Count; i++)
+            {
+                var f = fighters[i];
+                if (f == null || _busy.Contains(f)) continue;
+                Enlist(brawl, mine, foe, f, layout, index++);
+            }
             brawl.ShiftSlots();
             return true;
         }
@@ -89,22 +126,41 @@ namespace DistrictControl.Fight
         private void SignUp(Brawl brawl, FightSide ours, FightSide theirs)
         {
             if (ours.Squad == null) return;
-            var i = 0;
-            foreach (var f in ours.Squad.Fighters.Where(x => x != null && x.Alive))
-                Enlist(brawl, ours, theirs, f, i++);
+            var fighters = ours.Squad.Fighters;
+            var living = 0;
+            for (var i = 0; i < fighters.Count; i++)
+            {
+                var f = fighters[i];
+                if (f != null && f.Alive) living++;
+            }
+            living = Mathf.Max(1, living);
+            var layout = Formation.Build(ours, theirs, living);
+            var index = 0;
+            for (var i = 0; i < fighters.Count; i++)
+            {
+                var f = fighters[i];
+                if (f == null || !f.Alive) continue;
+                Enlist(brawl, ours, theirs, f, layout, index++);
+            }
         }
 
         private void Enlist(Brawl brawl, FightSide ours, FightSide theirs, Battler f, int index = 0)
         {
+            var living = Mathf.Max(1, ours.CountAlive() + (ours.Members.Contains(f) ? 0 : 1));
+            Enlist(brawl, ours, theirs, f, Formation.Build(ours, theirs, living), index);
+        }
+
+        private void Enlist(Brawl brawl, FightSide ours, FightSide theirs, Battler f,
+            Formation.Layout layout, int index)
+        {
             if (_busy.Contains(f)) return;
             ours.Members.Add(f);
-            var count = Mathf.Max(1, ours.Squad.Fighters.Count(x => x != null && x.Alive));
-            var spot = Formation.StandSpot(ours, theirs, index, count);
+            var spot = layout.Spot(index);
             var slot = new FightSlot(brawl, ours, theirs, spot);
             brawl.Map(f, slot);
             _busy.Add(f);
             f.Enter(slot);
-            f.Down += () => brawl.FighterDown();
+            f.Down += brawl.FighterDown;
         }
 
         private static void AimAt(FightSide ours, FightSide theirs)
@@ -140,9 +196,9 @@ namespace DistrictControl.Fight
             foreach (var brawl in _brawls)
             {
                 if (!brawl.Running) continue;
-                var all = brawl.Sides.SelectMany(s => s.Up()).ToList();
-                if (all.Count == 0) continue;
-                var dist = Vector3.Distance(Mid(all), anchor);
+                var mid = MidOfBrawl(brawl);
+                if (mid == Vector3.zero) continue;
+                var dist = Vector3.Distance(mid, anchor);
                 if (dist <= _cfg.MergeRadius && dist < bestDist)
                 {
                     bestDist = dist;
@@ -152,6 +208,24 @@ namespace DistrictControl.Fight
             return best;
         }
 
+        private static Vector3 MidOfBrawl(Brawl brawl)
+        {
+            var sum = Vector3.zero;
+            var n = 0;
+            for (var s = 0; s < brawl.Sides.Count; s++)
+            {
+                var members = brawl.Sides[s].Members;
+                for (var i = 0; i < members.Count; i++)
+                {
+                    var f = members[i];
+                    if (f == null || !f.Alive) continue;
+                    sum += f.transform.position;
+                    n++;
+                }
+            }
+            return n == 0 ? Vector3.zero : sum / n;
+        }
+
         private void Release(Brawl brawl)
         {
             foreach (var side in brawl.Sides)
@@ -159,17 +233,22 @@ namespace DistrictControl.Fight
                 {
                     if (f == null) continue;
                     _busy.Remove(f);
+                    f.Down -= brawl.FighterDown;
                     f.Leave();
                 }
         }
 
         private static Vector3 Mid(IEnumerable<Battler> group)
         {
-            var list = group.ToList();
-            if (list.Count == 0) return Vector3.zero;
             var sum = Vector3.zero;
-            foreach (var g in list) sum += g.transform.position;
-            return sum / list.Count;
+            var n = 0;
+            foreach (var g in group)
+            {
+                if (g == null) continue;
+                sum += g.transform.position;
+                n++;
+            }
+            return n == 0 ? Vector3.zero : sum / n;
         }
     }
 
@@ -183,13 +262,45 @@ namespace DistrictControl.Fight
         private const float RowSpacing = 1.25f;
         private const float EngageDistance = 3.2f;
 
-        public static Vector3 StandSpot(FightSide ours, FightSide theirs, int index, int count)
+        public readonly struct Layout
         {
-            var ourMid = Mid(Positions(ours));
-            var theirMid = Mid(Positions(theirs));
+            public readonly Vector3 Front;
+            public readonly Vector3 Right;
+            public readonly Vector3 BackDir;
+            public readonly int ColCount;
+
+            public Layout(Vector3 front, Vector3 right, Vector3 backDir, int colCount)
+            {
+                Front = front;
+                Right = right;
+                BackDir = backDir;
+                ColCount = colCount;
+            }
+
+            public Vector3 Spot(int index)
+            {
+                var col = index % ColCount;
+                var row = index / ColCount;
+                var x = (col - (ColCount - 1) * 0.5f) * ColSpacing;
+                var back = -row * RowSpacing;
+                return Front + Right * x + BackDir * back;
+            }
+        }
+
+        /// <summary>
+        /// Build formation axes once per side. Callers must NOT call <see cref="StandSpot"/> in a loop —
+        /// that recomputed midpoints per unit (O(N²) on every death).
+        /// </summary>
+        public static Layout Build(FightSide ours, FightSide theirs, int livingCount)
+        {
+            var ourMid = MidOfSide(ours);
+            var theirMid = MidOfSide(theirs);
 
             if (ourMid == Vector3.zero && theirMid == Vector3.zero)
-                return new Vector3((index % Cols) * ColSpacing, 0f, 0f);
+            {
+                // Placeholder axis until both sides have positions.
+                return new Layout(Vector3.zero, Vector3.right, Vector3.forward, Mathf.Min(Cols, Mathf.Max(1, livingCount)));
+            }
 
             if (theirMid == Vector3.zero) theirMid = ourMid + Vector3.right * 8f;
             if (ourMid == Vector3.zero) ourMid = theirMid + Vector3.left * 8f;
@@ -201,44 +312,40 @@ namespace DistrictControl.Fight
 
             var right = Vector3.Cross(Vector3.up, toEnemy).normalized;
             var front = theirMid - toEnemy * EngageDistance;
-
-            var cols = Mathf.Min(Cols, Mathf.Max(1, count));
-            var col = index % cols;
-            var row = index / cols;
-            var x = (col - (cols - 1) * 0.5f) * ColSpacing;
-            var back = -row * RowSpacing;
-
-            return front + right * x + toEnemy * back;
+            var cols = Mathf.Min(Cols, Mathf.Max(1, livingCount));
+            return new Layout(front, right, toEnemy, cols);
         }
 
-        public static IEnumerable<Battler> Positions(FightSide side)
+        public static Vector3 StandSpot(FightSide ours, FightSide theirs, int index, int count)
+            => Build(ours, theirs, count).Spot(index);
+
+        public static Vector3 MidOfSide(FightSide side)
         {
-            if (side == null) yield break;
+            if (side == null) return Vector3.zero;
 
-            var anyMember = false;
-            foreach (var m in side.Up())
-            {
-                anyMember = true;
-                yield return m;
-            }
-
-            if (anyMember || side.Squad == null) yield break;
-
-            // During first SignUp the foe Members list is still empty — use squad roster.
-            foreach (var f in side.Squad.Fighters)
-            {
-                if (f != null && f.Alive) yield return f;
-            }
-        }
-
-        public static Vector3 Mid(IEnumerable<Battler> group)
-        {
             var sum = Vector3.zero;
             var n = 0;
-            foreach (var g in group)
+
+            var members = side.Members;
+            for (var i = 0; i < members.Count; i++)
             {
-                if (g == null) continue;
-                sum += g.transform.position;
+                var m = members[i];
+                if (m == null || !m.Alive) continue;
+                sum += m.transform.position;
+                n++;
+            }
+
+            if (n > 0) return sum / n;
+
+            // During first SignUp the foe Members list may still be empty — use squad roster.
+            var squad = side.Squad;
+            if (squad == null) return Vector3.zero;
+            var fighters = squad.Fighters;
+            for (var i = 0; i < fighters.Count; i++)
+            {
+                var f = fighters[i];
+                if (f == null || !f.Alive) continue;
+                sum += f.transform.position;
                 n++;
             }
             return n == 0 ? Vector3.zero : sum / n;
