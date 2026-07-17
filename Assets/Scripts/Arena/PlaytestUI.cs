@@ -31,7 +31,7 @@ namespace DistrictControl.Arena
             var x = 12f;
             var y = 12f;
 
-            GUI.Box(new Rect(x - 6f, y - 6f, w + 12f, 280f), GUIContent.none);
+            GUI.Box(new Rect(x - 6f, y - 6f, w + 12f, 316f), GUIContent.none);
             GUI.Label(new Rect(x, y, w, 22f), "District Control TA", _titleStyle);
             y += 28f;
 
@@ -61,6 +61,10 @@ namespace DistrictControl.Arena
 
             if (GUI.Button(new Rect(x, y, w, h), "F Stress 256", _buttonStyle))
                 _keys.SpawnStressWave();
+            y += h + 4f;
+
+            if (GUI.Button(new Rect(x, y, w, h), "C Clear All", _buttonStyle))
+                _keys.ClearAll();
         }
 
         private void EnsureStyles()

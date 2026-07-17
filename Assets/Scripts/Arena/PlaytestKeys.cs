@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Collections.Generic;
 using DistrictControl.Fight;
 using DistrictControl.Presentation;
@@ -18,6 +19,7 @@ namespace DistrictControl.Arena
         private readonly Dictionary<Faction, Squad> _squads = new();
         private SpawnDesk _desk;
         private FocusOrder _order;
+        private bool _poolsReady;
 
         private void Awake()
         {
@@ -26,6 +28,8 @@ namespace DistrictControl.Arena
                 var sys = new GameObject("SYS_Game");
                 sys.AddComponent<FightHub>();
             }
+
+            CombatSimSystem.Ensure();
 
             if (unitsRoot == null) unitsRoot = transform;
 
@@ -85,6 +89,27 @@ namespace DistrictControl.Arena
             }
         }
 
+        private void Start()
+        {
+            // Spread Instantiates across frames so Enter Play Mode does not hitch on one frame.
+            StartCoroutine(PrewarmPools());
+        }
+
+        private IEnumerator PrewarmPools()
+        {
+            ShotFx.Warm();
+
+            const int perFrame = 32;
+            while (_desk.Created < SpawnDesk.PrewarmCapacity)
+            {
+                _desk.PrewarmStep(SpawnDesk.PrewarmCapacity, perFrame);
+                yield return null;
+            }
+
+            _poolsReady = true;
+            Debug.Log($"[PlaytestKeys] Pools ready: {_desk.PoolFree} units + ShotFx warmed. Stress F can stack without Instantiate.");
+        }
+
         private bool _warnedNoKeyboard;
 
         private void Update()
@@ -100,7 +125,10 @@ namespace DistrictControl.Arena
                     kb.rKey.wasPressedThisFrame,
                     kb.tKey.wasPressedThisFrame,
                     kb.yKey.wasPressedThisFrame,
-                    kb.fKey.wasPressedThisFrame);
+                    kb.fKey.wasPressedThisFrame,
+                    kb.vKey.wasPressedThisFrame,
+                    kb.bKey.wasPressedThisFrame,
+                    kb.cKey.wasPressedThisFrame);
                 return;
             }
 #endif
@@ -112,7 +140,10 @@ namespace DistrictControl.Arena
                 Input.GetKeyDown(KeyCode.R),
                 Input.GetKeyDown(KeyCode.T),
                 Input.GetKeyDown(KeyCode.Y),
-                Input.GetKeyDown(KeyCode.F));
+                Input.GetKeyDown(KeyCode.F),
+                Input.GetKeyDown(KeyCode.V),
+                Input.GetKeyDown(KeyCode.B),
+                Input.GetKeyDown(KeyCode.C));
 #elif ENABLE_INPUT_SYSTEM
             if (!_warnedNoKeyboard)
             {
@@ -122,7 +153,8 @@ namespace DistrictControl.Arena
 #endif
         }
 
-        private void PollKeys(bool k1, bool k2, bool k3, bool r, bool t, bool y, bool f)
+        private void PollKeys(bool k1, bool k2, bool k3, bool r, bool t, bool y, bool f,
+            bool v = false, bool b = false, bool c = false)
         {
             if (k1) SpawnLine(Faction.Red, new Vector3(-8, 0, 0), 3);
             if (k2) SpawnLine(Faction.Blue, new Vector3(8, 0, 0), 3);
@@ -130,7 +162,41 @@ namespace DistrictControl.Arena
             if (r) ReinforceRed();
             if (t) FocusRedOnBlue();
             if (y) SpawnThreeGangs();
-            if (f) SpawnStressWave();
+            if (f)
+            {
+                if (!_poolsReady)
+                    Debug.LogWarning("[PlaytestKeys] Pools still warming — Stress may Instantiate leftovers this frame.");
+                SpawnStressWave();
+            }
+            if (v)
+            {
+                ShotFx.Enabled = !ShotFx.Enabled;
+                Debug.Log($"[PlaytestKeys] Shot FX {(ShotFx.Enabled ? "ON" : "OFF")}");
+            }
+            if (b)
+            {
+                ShotFx.LightsEnabled = !ShotFx.LightsEnabled;
+                Debug.Log($"[PlaytestKeys] Muzzle lights {(ShotFx.LightsEnabled ? "ON" : "OFF")}");
+            }
+            if (c) ClearAll();
+        }
+
+        /// <summary>
+        /// Returns every unit to the pool, stops brawls, and clears live FX.
+        /// Does not affect Stress F accumulate — clear is explicit (button / C).
+        /// </summary>
+        public void ClearAll()
+        {
+            _order?.Reset();
+            _order = null;
+            ShotFx.ClearLive();
+            FightHub.Instance?.ResetFights();
+            _desk.ReclaimAll();
+
+            foreach (var kv in _squads)
+                kv.Value.Fighters.Clear();
+
+            Debug.Log($"[PlaytestKeys] Cleared. Pool free={_desk.PoolFree} active={_desk.ActiveCount}");
         }
 
         public void ReinforceRed()
@@ -159,13 +225,11 @@ namespace DistrictControl.Arena
         }
 
         /// <summary>
-        /// Stress harness for profiling: 128 Red + 128 Blue (256 units).
-        /// If the editor hitch makes Stats unreadable, temporarily spawn fewer —
-        /// relative Before/After still holds and is easier to screenshot.
+        /// Stress harness: +128 Red + 128 Blue per press. Waves accumulate so you can
+        /// stack stress (256, 512, …) without resetting.
         /// </summary>
         public void SpawnStressWave()
         {
-            // 8 rows x 16 units per side = 256 total.
             for (var row = 0; row < 8; row++)
             {
                 var z = -7f + row * 2f;

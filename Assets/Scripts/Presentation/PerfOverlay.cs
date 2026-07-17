@@ -48,7 +48,7 @@ namespace DistrictControl.Presentation
             EnsureStyles();
 
             const float w = 280f;
-            const float h = 168f;
+            const float h = 186f;
             var x = Screen.width - w - 12f;
             var y = 12f;
 
@@ -68,7 +68,7 @@ namespace DistrictControl.Presentation
             line += 18f;
             GUI.Label(new Rect(x + 10f, line, w - 20f, 18f), $"FX pool children {_poolChildren}   in-use {_particleInUse}");
             line += 18f;
-            GUI.Label(new Rect(x + 10f, line, w - 20f, 18f), $"Live muzzle lights {_liveLights}");
+            GUI.Label(new Rect(x + 10f, line, w - 20f, 18f), $"Live tracers {ShotFx.LiveTracerCount}   lights {_liveLights}");
         }
 
         private void EnsureStyles()
